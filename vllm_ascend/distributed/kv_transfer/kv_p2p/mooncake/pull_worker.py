@@ -41,6 +41,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakeTransferMetadataGroups,
     ReqMeta,
 )
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.mla_transfer import MLACacheTransferLayout
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     SizedDict,
     ensure_zmq_recv,
@@ -1040,6 +1041,54 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
             dst_list.append(remote_base_addr + remote_block_group[0] * remote_block_stride + remote_inner_offset)
             length_list.append(transfer_len * len(local_block_group))
 
+    def _append_mla_layout_transfer_addresses(
+        self,
+        local_layer_index: int,
+        remote_layer_index: int,
+        remote_base_addrs: list[int],
+        remote_metadata: MooncakePPTransferMetadata,
+        transfer_entries: list[tuple[str, list[int], list[int]]],
+        src_list: list[int],
+        dst_list: list[int],
+        length_list: list[int],
+    ) -> None:
+        local_shapes = self.block_shapes[local_layer_index]
+        remote_shapes = remote_metadata.block_shapes[remote_layer_index]
+        component_sizes: tuple[int, int] | None = None
+        for shapes in (local_shapes, remote_shapes):
+            if len(shapes) == 2 and all(len(shape) == 3 for shape in shapes):
+                component_sizes = (shapes[0][-1], shapes[1][-1])
+                break
+        if component_sizes is None:
+            # A flat component-major page does not encode the NoPE/RoPE
+            # boundary. Resolve it from this layer's model geometry instead
+            # of treating equal byte counts as proof of equal layouts.
+            config = getattr(getattr(self.vllm_config, "model_config", None), "hf_text_config", None)
+            nope_size = getattr(config, "kv_lora_rank", None)
+            rope_size = getattr(config, "qk_rope_head_dim", None)
+            if nope_size is None or rope_size is None:
+                raise ValueError("Mooncake dense MLA layout conversion requires NoPE/RoPE component sizes")
+            component_sizes = (nope_size, rope_size)
+
+        local = MLACacheTransferLayout.from_metadata(
+            self.kv_caches_base_addr[local_layer_index],
+            self.block_strides[local_layer_index],
+            self.block_lens[local_layer_index],
+            local_shapes,
+            component_sizes,
+            element_size=2,
+        )
+        remote = MLACacheTransferLayout.from_metadata(
+            remote_base_addrs,
+            remote_metadata.block_strides[remote_layer_index],
+            remote_metadata.block_lens[remote_layer_index],
+            remote_shapes,
+            component_sizes,
+            element_size=2,
+        )
+        for _, local_block_ids, remote_block_ids in transfer_entries:
+            local.append_transfer_addresses(remote, local_block_ids, remote_block_ids, src_list, dst_list, length_list)
+
     def _append_spec_transfer_addresses(
         self,
         spec_index: int,
@@ -1107,6 +1156,27 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
             for (local_layer_index, remote_layer_index), transfer_entries in transfer_entries_by_layer.items():
                 local_base_addrs = self.kv_caches_base_addr[local_layer_index]
                 remote_base_addrs = remote_tp_metadata.kv_caches_base_addr[remote_layer_index]
+                if (
+                    isinstance(spec, (MLAAttentionSpec, SlidingWindowMLASpec))
+                    and not isinstance(spec, AscendSFAIndexerCacheSpec)
+                    and not is_circular_kv_cache_spec(spec)
+                    and spec.dtype in (torch.float16, torch.bfloat16)
+                    and getattr(spec, "tokens_per_state", 1) == 1
+                    and not getattr(spec, "cache_sparse_sfa_c8", False)
+                    and not getattr(spec, "cache_sparse_sfa_turboquant", False)
+                    and self.block_shapes[local_layer_index] != remote_metadata.block_shapes[remote_layer_index]
+                ):
+                    self._append_mla_layout_transfer_addresses(
+                        local_layer_index,
+                        remote_layer_index,
+                        remote_base_addrs,
+                        remote_metadata,
+                        transfer_entries,
+                        src_list,
+                        dst_list,
+                        length_list,
+                    )
+                    continue
                 if len(local_base_addrs) != len(remote_base_addrs):
                     raise ValueError(
                         f"Mooncake KV tensor count mismatch for layer {self.layer_names[local_layer_index]!r}: "

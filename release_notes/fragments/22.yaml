@@ -1,0 +1,8 @@
+pr: 22
+entries:
+  - category: bugfix
+    text: >-
+      Fixed KV transfer failures in MooncakeV2 disaggregated serving when PCP
+      prefill and FlashMLA decode select different FP16/BF16 MLA cache layouts.
+      Decode can retain FlashMLA and DSpARK without forcing both endpoints to
+      use the same attention backend.

@@ -1605,6 +1605,7 @@ def test_whole_block_coalescing_is_prepared_per_request_and_reused_across_layers
         kv_caches_base_addr=[[1000], [2000]],
         block_strides=[[128], [128]],
         block_lens=[[128], [128]],
+        block_shapes=[[(1, 16, 4)], [(1, 16, 4)]],
     )
     remote = make_pp_metadata(
         layer_names=["layer.0", "layer.1"],
